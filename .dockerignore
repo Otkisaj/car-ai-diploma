@@ -1,0 +1,47 @@
+# VCS / tooling
+.git
+.gitignore
+.github
+.vscode
+.claude
+.idea
+
+# deps & build artifacts (пересобираются внутри образа)
+# КРИТИЧНО: иначе COPY . . затрёт musl-deps из deps-стейджа хостовыми
+**/node_modules
+**/.next
+**/out
+**/dist
+**/build
+.turbo
+**/.turbo
+**/*.tsbuildinfo
+
+# env & secrets (compose инжектит через env_file; не запекаем в образ)
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+
+# тесты / отчёты
+coverage
+**/coverage
+test-results
+**/test-results
+playwright-report
+**/playwright-report
+blob-report
+**/blob-report
+**/playwright/.cache
+
+# payload uploads (рантайм-данные, не вход для сборки)
+media
+**/media
+
+# misc
+**/.DS_Store
+*.pem
+npm-debug.log*
+*.md

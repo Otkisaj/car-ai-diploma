@@ -1,0 +1,195 @@
+import {
+  convertToModelMessages,
+  stepCountIs,
+  streamText,
+  tool,
+  type InferUITools,
+  type UIDataTypes,
+  type UIMessage,
+} from 'ai'
+import {
+  CarSearchParamsSchema,
+  BRAND_VALUES,
+  clampLimit,
+  priceDropPercent,
+  priceRating,
+  type PriceStats,
+} from '@car/shared'
+import { priceStatsViaMcp, searchCarsViaMcp } from '@/lib/car-mcp'
+import { getChatModel } from '@/lib/ai-model'
+import { localSystemPrompt, systemPrompt } from '@/lib/chat-prompt'
+import { logAiRequest, type ToolTrace } from '@/lib/ai-log'
+import { translate, type Locale } from '@/lib/i18n'
+
+/**
+ * Инструменты создаются на каждый запрос: так каждый вызов пишется в трассу этого запроса
+ * (какой инструмент, с какими параметрами, сколько результатов, сколько мс).
+ */
+function buildTools(trace: ToolTrace[], userText: string, firstTurn: boolean) {
+  async function traced<T>(
+    name: string,
+    input: object,
+    run: () => Promise<T>,
+    count: (r: T) => number | null,
+  ): Promise<T> {
+    const started = Date.now()
+    try {
+      const result = await run()
+      trace.push({ tool: name, input: { ...input }, totalDocs: count(result), ms: Date.now() - started })
+      return result
+    } catch (e) {
+      trace.push({
+        tool: name,
+        input: { ...input },
+        totalDocs: null,
+        ms: Date.now() - started,
+        error: (e as Error).message?.slice(0, 300) ?? 'error',
+      })
+      throw e
+    }
+  }
+
+  const searchCars = tool({
+    description:
+      'Search the used-car listings database. All parameters are optional filters combined with AND. ' +
+      'Returns totalDocs (number of matches) and the matching cars.',
+    inputSchema: CarSearchParamsSchema,
+    execute: (params) =>
+      traced(
+        'searchCars',
+        params,
+        () => searchCarsViaMcp({ ...params, limit: clampLimit(params.limit) }, userText, firstTurn),
+        (r) => r.totalDocs,
+      ),
+    // модели отдаём компактную выжимку (без фото/ссылок/описаний) — экономия токенов
+    // и лимитов Groq; полные данные остаются в UI-части сообщения для карточек
+    toModelOutput: ({ output }) => ({
+      type: 'json',
+      value: {
+        totalDocs: output.totalDocs,
+        filtersUsed: output.appliedParams,
+        // компактно: одна строка на машину — в ~3 раза меньше токенов, чем JSON-объекты
+        // (бесплатный Groq ограничен ~8k токенов в минуту)
+        cars: output.docs.map((c) =>
+          [
+            c.name,
+            `${c.price_zl} zł`,
+            `${c.mileage_km} km`,
+            c.fuel_type,
+            c.transmission,
+            c.body_type,
+            `${c.horsepower} HP`,
+            c.city,
+            `price_rating: ${priceRating(c.price_zl, c.market_median) ?? 'n/a'}`,
+            // sprzedający obniżył cenę (cron / admin) — asystent może o tym wspomnieć
+            priceDropPercent(c.price_zl, c.previous_price_zl)
+              ? `price_dropped: -${priceDropPercent(c.price_zl, c.previous_price_zl)}% (was ${c.previous_price_zl} zł)`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(', '),
+        ),
+      },
+    }),
+  })
+
+  const getPriceStatsTool = tool({
+    description:
+      'Market price statistics (count, average, median, min, max price, average mileage and year) ' +
+      'for cars matching the filters. Use it to judge whether a price is good.',
+    inputSchema: CarSearchParamsSchema.omit({ sort: true, limit: true }),
+    execute: (params): Promise<PriceStats> =>
+      traced('getPriceStats', params, () => priceStatsViaMcp(params), (r) => r.count),
+  })
+
+  return { searchCars, getPriceStats: getPriceStatsTool }
+}
+
+export type ChatTools = InferUITools<ReturnType<typeof buildTools>>
+export type ChatMessage = UIMessage<never, UIDataTypes, ChatTools>
+
+// сколько последних сообщений отправлять модели (экономия контекста бесплатного тарифа)
+const HISTORY_LIMIT = 20
+
+function firstLocalTool(text: string): 'searchCars' | 'getPriceStats' | undefined {
+  if (/(czy.*cena|dobra cena|ile koszt|średnia cena|медиан|средняя цена|хорошая цена|нормальн.*цена|выгодн|дорог|дешев|good price|fair price|average price|price statistics|worth the price)/i.test(text)) {
+    return 'getPriceStats'
+  }
+  const wantsSearch = /(szuk|znaj|pokaż|poleć|chcę|ищ|найд|подбер|покаж|хочу|find|show|recommend|looking for|want|красн|ч[её]рн|czerw|czarn|\bred\b|\bblack\b|дизел|diesel|kombi|универсал|automatic|автомат|\bdo\s*\d|до\s*\d|under\s*\d)/i.test(text)
+  const namesBrand = BRAND_VALUES.some((brand) => text.toLowerCase().includes(brand))
+  return wantsSearch || namesBrand ? 'searchCars' : undefined
+}
+
+export async function streamResponse(messages: ChatMessage[], authToken: string | undefined, locale: Locale) {
+  const { model, providerOptions, label } = getChatModel()
+  const lastUser = [...messages].reverse().find((m) => m.role === 'user')
+  const lastText = lastUser?.parts.map((p) => (p.type === 'text' ? p.text : '')).join(' ') ?? ''
+  const language = ({ pl: 'Polish', en: 'English', ru: 'Russian' } as const)[locale]
+
+  const trace: ToolTrace[] = []
+  const started = Date.now()
+  // пишем ровно одну запись на ответ: при ошибке AI SDK вызывает и onError, и onFinish
+  let logged = false
+  const log = (extra: { steps: number; inputTokens?: number; outputTokens?: number; error?: string }) => {
+    if (logged) return
+    logged = true
+    return logAiRequest(authToken, {
+      model: label,
+      language,
+      userMessage: lastText,
+      tools: trace,
+      steps: extra.steps,
+      totalMs: Date.now() - started,
+      inputTokens: extra.inputTokens ?? null,
+      outputTokens: extra.outputTokens ?? null,
+      error: extra.error ?? null,
+    })
+  }
+
+  const result = streamText({
+    model,
+    providerOptions,
+    tools: buildTools(trace, lastText, messages.filter((m) => m.role === 'user').length === 1),
+    system: label.startsWith('ollama/') ? localSystemPrompt(language) : systemPrompt(language),
+    messages: await convertToModelMessages(messages.slice(-(label.startsWith('ollama/') ? 10 : HISTORY_LIMIT)), {
+      ignoreIncompleteToolCalls: true,
+    }),
+    temperature: 0.3,
+    maxOutputTokens: label.startsWith('ollama/') ? 220 : undefined,
+    maxRetries: 4,
+    // до 4 шагов: поиск → (повторный поиск / статистика) → ответ текстом
+    stopWhen: stepCountIs(4),
+    prepareStep: ({ stepNumber }) => {
+      const name = label.startsWith('ollama/') && stepNumber === 0 ? firstLocalTool(lastText) : undefined
+      return name ? { toolChoice: { type: 'tool', toolName: name } } : {}
+    },
+    onFinish: ({ steps, totalUsage }) =>
+      void log({
+        steps: steps.length,
+        inputTokens: totalUsage.inputTokens,
+        outputTokens: totalUsage.outputTokens,
+      }),
+    onError: ({ error }) => {
+      console.error(`[chat] ${label} error:`, error)
+      void log({ steps: 0, error: error instanceof Error ? error.message.slice(0, 300) : 'error' })
+    },
+  })
+
+  return result.toUIMessageStreamResponse({
+    onError: (error) => humanizeError(error, locale),
+  })
+}
+
+// понятное сообщение в UI вместо "An error occurred"
+function humanizeError(error: unknown, locale: Locale): string {
+  const msg = error instanceof Error ? error.message : String(error)
+  if (/rate.?limit|429|tokens per/i.test(msg))
+    return `${translate(locale, 'quotaExceeded')}. ${translate(locale, 'tryLater')}`
+  if (/api key|401|unauthor/i.test(msg)) return translate(locale, 'modelKeyInvalid')
+  if (/fetch failed|ECONNREFUSED/i.test(msg)) return translate(locale, 'listingsUnavailable')
+  return translate(locale, 'assistantFailed')
+}
+
+export function createChatUUID() {
+  return crypto.randomUUID()
+}

@@ -1,0 +1,44 @@
+CarSearch — как запустить (5 минут)
+====================================
+
+1. Установить Docker Desktop: https://www.docker.com/products/docker-desktop/
+   (после установки запустить его и дождаться зелёного статуса «Engine running»).
+
+2. Вписать ключ Groq (бесплатный: https://console.groq.com/keys → Create API Key).
+   Открыть файл .env в корне папки и вставить ключ после знака «=»:
+
+       GROQ_API_KEY=gsk_...
+
+   Ключ в архиве специально стёрт — передаётся отдельно (или создай свой, это бесплатно).
+   Если будешь запускать без Docker — тот же ключ вписать ещё в apps/web/.env и apps/api/.env.
+
+3. В папке проекта открыть терминал и выполнить:
+
+       docker compose up --build
+
+   Первый запуск ~5–10 минут (скачивает образы, собирает проект, создаёт 5000 объявлений).
+   Готово, когда в логах появится web «Ready».
+
+4. Открыть в браузере:
+   - чат:              http://localhost:3000   (регистрация не нужна, гостевой вход)
+   - метрики AI:       http://localhost:3000/insights
+                       вход: admin@example.com / admin12345
+   - API:              http://localhost:3001/health
+
+Остановить: Ctrl+C.  Сбросить базу (пересоздать объявления): docker compose down -v
+
+Полезное
+--------
+- Подтверждение почты и сброс пароля: в корневом .env укажи MAIL_TRANSPORT=gmail,
+  SMTP_USER (адрес Gmail) и SMTP_APP_PASSWORD (пароль приложения). После проверки
+  отправки включи REQUIRE_EMAIL_VERIFICATION=true и пересоздай контейнеры:
+  docker compose up -d --force-recreate api web
+  Пароль приложения не публикуй и не добавляй в git.
+- Лимит бесплатного Groq — 200 000 токенов в сутки на модель. При исчерпании чат сам
+  переключается на запасную модель; на следующий день лимит восстанавливается.
+- Переход на OpenAI: в .env поставить AI_PROVIDER=openai и OPENAI_API_KEY=sk-...
+- Все объявления синтетические, откалиброваны по открытым данным CEPiK — см. docs/architektura.md.
+- Подробности: README.md (рус.), docs/architektura.md (pl., для дипломной работы).
+- Папка содержит git-историю — можно сразу залить на GitHub:
+      git remote add origin https://github.com/<логин>/car-ai.git
+      git push -u origin main

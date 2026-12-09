@@ -1,0 +1,90 @@
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: car
+    ports:
+      - '5432:5432'
+    volumes:
+      - car_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d car']
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # Одноразовый контейнер: создаёт схему (DDL на старте) и идемпотентно сидит
+  # (SEED_FRESH=false — машины только если пусто). Должен отработать до api.
+  api-seed:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: seeder
+    env_file:
+      - .env
+    environment:
+      SEED_FRESH: 'false'
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: runner
+    env_file:
+      - .env
+    environment:
+      PORT: '3001'
+    ports:
+      - '3001:3001'
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api-seed:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:0.40.18
+    profiles: [local-ai]
+    gpus: all
+    environment:
+      OLLAMA_CONTEXT_LENGTH: '8192'
+    restart: unless-stopped
+    ports:
+      - '11434:11434'
+    volumes:
+      - car_ollama:/root/.ollama
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      target: runner
+      args:
+        NEXT_PUBLIC_SERVER_URL: http://localhost:3000
+    env_file:
+      - .env
+    environment:
+      # server-side BFF: web → api по внутренней сети compose
+      API_URL: http://api:3001
+      MCP_URL: http://api:3001/mcp
+      OLLAMA_URL: http://ollama:11434/v1
+      # демо по http (в т.ч. по IP в локальной сети): Secure-cookie там не сохранится
+      COOKIE_SECURE: 'false'
+    ports:
+      - '3000:3000'
+    depends_on:
+      api:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  car_pgdata:
+  car_ollama:
